@@ -33,9 +33,10 @@ gh auth login
 ## Context7 command fails
 
 Possible causes:
-- Invalid `--library` id
+- Invalid `--library` id (a leading `/`, as in `/vercel/next.js`, is accepted and stripped)
 - Network timeout
 - Malformed `--topic`
+- Response that is not documentation (non-200 status, redirect, or body under `C7_MIN_BYTES`, default 200): the script exits with an error and records no evidence
 
 Retry with explicit parameters:
 

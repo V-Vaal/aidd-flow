@@ -50,7 +50,26 @@ if ! [[ "$TOKENS" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+# Context7 IDs are often written "/org/project"; the REST path expects "org/project".
+# A leading slash yields ".../code//org/project", which the API answers with a 308 redirect.
+LIBRARY="$(printf '%s' "$LIBRARY" | sed 's#^/*##')"
+if [ -z "$LIBRARY" ]; then
+  echo "Error: --library is empty after normalization" >&2
+  exit 1
+fi
+
+# Minimum size of a response accepted as documentation (redirect or error bodies are tiny).
+C7_MIN_BYTES="${C7_MIN_BYTES:-200}"
+
 mkdir -p "$CACHE_DIR" "$WORK_DIR"
+
+# Evidence is only recorded for real documentation: non-trivial Markdown with a heading.
+is_valid_docs() {
+  local file="$1"
+  [ -s "$file" ] || return 1
+  [ "$(wc -c < "$file")" -ge "$C7_MIN_BYTES" ] || return 1
+  grep -q '^#' "$file"
+}
 
 ensure_summary_file() {
   if [ ! -f "$SUMMARY_FILE" ]; then
@@ -121,7 +140,7 @@ fi
 CACHE_KEY=$(printf '%s|%s|%s' "$LIBRARY" "$TOPIC_Q" "$TOKENS" | cksum | awk '{print $1}')
 CACHE_FILE="$CACHE_DIR/${CACHE_KEY}.md"
 
-if [ -f "$CACHE_FILE" ]; then
+if [ -f "$CACHE_FILE" ] && is_valid_docs "$CACHE_FILE"; then
   now_epoch=$(date +%s)
   file_epoch=$(date -r "$CACHE_FILE" +%s)
   age=$((now_epoch - file_epoch))
@@ -139,19 +158,35 @@ if [ -n "$TOPIC_Q" ]; then
 fi
 URL="${BASE_URL}?${QUERY}"
 
-RESPONSE=$(curl -sf --max-time 15 "$URL" 2>/dev/null) || {
+TMP_FILE="$(mktemp "$CACHE_DIR/.fetch.XXXXXX")"
+trap 'rm -f "$TMP_FILE"' EXIT
+
+HTTP_CODE=$(curl -s -L --max-redirs 3 --max-time 15 -o "$TMP_FILE" -w '%{http_code}' "$URL" 2>/dev/null) || {
   EXIT=$?
-  if [ $EXIT -eq 22 ]; then
+  echo "Network error (curl exit $EXIT): unable to fetch Context7." >&2
+  exit 1
+}
+
+case "$HTTP_CODE" in
+  200) ;;
+  404)
     cat >&2 <<EOF_ERR
 Error: unsupported or unknown library-id: "${LIBRARY}"
 Check exact ID (example: reactjs/react.dev, wevm/wagmi, vercel/next.js).
 EOF_ERR
-  else
-    echo "Network error (curl exit $EXIT): unable to fetch Context7." >&2
-  fi
-  exit 1
-}
+    exit 1
+    ;;
+  *)
+    echo "Error: Context7 answered HTTP ${HTTP_CODE}. No evidence recorded." >&2
+    exit 1
+    ;;
+esac
 
-printf '%s' "$RESPONSE" > "$CACHE_FILE"
+if ! is_valid_docs "$TMP_FILE"; then
+  echo "Error: Context7 returned no usable documentation ($(wc -c < "$TMP_FILE") bytes). No evidence recorded." >&2
+  exit 1
+fi
+
+mv "$TMP_FILE" "$CACHE_FILE"
 record_context7_evidence "network"
-printf '%s' "$RESPONSE"
+cat "$CACHE_FILE"
